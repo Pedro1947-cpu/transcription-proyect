@@ -102,6 +102,31 @@ def prioridad(audio: Path) -> tuple:
     return (not es_ensayo, tamano)
 
 
+# Frases que Whisper se inventa con ruido de fondo o voz lejana (vienen de subtítulos de YouTube).
+_FRASE = (r"(gracias( a todos)?( por ver( el v[ií]deo)?)?|¡?suscr[ií]bete( al canal)?|"
+          r"subt[ií]tulos[^.]*|[^.]*amara\.org[^.]*|clase de medicina|no|s[ií]|saludo|\.\.\.)")
+RELLENO = re.compile(rf"^\s*({_FRASE}[\s.!¡?]*)+$", re.IGNORECASE)
+RELLENO_FINAL = re.compile(r"(\s*(gracias( por ver( el v[ií]deo)?)?|¡?suscr[ií]bete( al canal)?)[.!]*)+\s*$",
+                           re.IGNORECASE)
+
+
+def limpiar(resultado: dict) -> dict:
+    """Quita los segmentos que casi seguro son alucinaciones de Whisper."""
+    buenos = []
+    for seg in resultado.get("segments", []):
+        texto = seg.get("text", "").strip()
+        if not texto or RELLENO.match(texto):
+            continue
+        if seg.get("no_speech_prob", 0) > 0.6 and seg.get("avg_logprob", 0) < -1.0:
+            continue
+        if seg.get("compression_ratio", 0) > 2.4:  # texto que se repite en bucle
+            continue
+        # Frase real con «Gracias.» pegado al final: se quita solo el relleno.
+        texto = RELLENO_FINAL.sub("", texto).strip() or texto
+        buenos.append(dict(seg, text=texto))
+    return dict(resultado, segments=buenos, text=" ".join(s["text"] for s in buenos))
+
+
 def permitir_descargas_de_drive() -> None:
     """Deja que este proceso (y ffmpeg, que hereda la política) baje audios «solo en la nube».
 
@@ -171,14 +196,23 @@ def main() -> int:
         inicio = time.time()
         try:
             descargar(audio)
-            resultado = mlx_whisper.transcribe(
-                str(audio),
+            opciones = dict(
                 path_or_hf_repo=MODELO_POR_DEFECTO,
                 language="es",
                 initial_prompt=PROMPT_MEDICINA,
                 condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+                logprob_threshold=-1.0,
+                compression_ratio_threshold=2.4,
                 verbose=False,
             )
+            try:
+                # Salta los silencios largos donde Whisper suele inventar frases.
+                resultado = mlx_whisper.transcribe(str(audio), word_timestamps=True,
+                                                   hallucination_silence_threshold=2.0, **opciones)
+            except TypeError:  # versión de mlx-whisper sin esa opción
+                resultado = mlx_whisper.transcribe(str(audio), **opciones)
+            resultado = limpiar(resultado)
         except Exception as e:  # noqa: BLE001 - se reintenta en la próxima revisión
             fallidos[str(audio)] = fallidos.get(str(audio), 0) + 1
             ESTADO.write_text(json.dumps(fallidos, ensure_ascii=False, indent=1))
